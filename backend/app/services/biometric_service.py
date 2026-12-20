@@ -104,25 +104,40 @@ def detect_faces_detailed(image: np.ndarray) -> Tuple[List[Tuple[int, int, int, 
 
     img_h, img_w = image.shape[:2]
 
-    # 1. Primary: YuNet Deep Learning Detector
+    # 1. Primary: YuNet Deep Learning Detector (downscale oversized frames for speed & consistent receptive field)
     if _yunet_detector is not None:
         try:
+            max_dim = max(img_w, img_h)
+            scale = 1.0
+            det_image = image
+            if max_dim > 640:
+                scale = 640.0 / float(max_dim)
+                det_w = max(1, int(round(img_w * scale)))
+                det_h = max(1, int(round(img_h * scale)))
+                det_image = cv2.resize(image, (det_w, det_h), interpolation=cv2.INTER_AREA)
+            else:
+                det_w, det_h = img_w, img_h
+
             with _detector_lock:
-                _yunet_detector.setInputSize((img_w, img_h))
-                ret, raw_faces = _yunet_detector.detect(image)
+                _yunet_detector.setInputSize((det_w, det_h))
+                ret, raw_faces = _yunet_detector.detect(det_image)
 
             if ret and raw_faces is not None and len(raw_faces) > 0:
+                inv_scale = 1.0 / scale
                 # Filter valid detections and sort largest area first
                 valid_boxes = []
                 valid_raw = []
                 for rf in raw_faces:
-                    x = max(0, int(round(rf[0])))
-                    y = max(0, int(round(rf[1])))
-                    w = min(img_w - x, int(round(rf[2])))
-                    h = min(img_h - y, int(round(rf[3])))
+                    rf_scaled = rf.copy()
+                    if scale != 1.0:
+                        rf_scaled[:14] = rf_scaled[:14] * inv_scale
+                    x = max(0, int(round(rf_scaled[0])))
+                    y = max(0, int(round(rf_scaled[1])))
+                    w = min(img_w - x, int(round(rf_scaled[2])))
+                    h = min(img_h - y, int(round(rf_scaled[3])))
                     if w >= 25 and h >= 25:
                         valid_boxes.append((x, y, w, h))
-                        valid_raw.append(rf)
+                        valid_raw.append(rf_scaled)
 
                 if valid_boxes:
                     # Sort descending by bounding box area (w * h)
@@ -180,7 +195,8 @@ def extract_face_embedding(
                     feat = _sface_recognizer.feature(aligned_face).flatten()
                 else:
                     # Standardized 112x112 direct crop
-                    resized = cv2.resize(face_img, (112, 112))
+                    interp = cv2.INTER_AREA if min(face_img.shape[:2]) > 112 else cv2.INTER_CUBIC
+                    resized = cv2.resize(face_img, (112, 112), interpolation=interp)
                     feat = _sface_recognizer.feature(resized).flatten()
 
             norm = float(np.linalg.norm(feat))
@@ -276,21 +292,29 @@ def check_anti_spoofing(
     if fh < 24 or fw < 24:
         return True, 0.10, "Face resolution too low for biometric liveness verification"
 
-    gray = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY) if len(face_img.shape) == 3 else face_img
-    hsv = cv2.cvtColor(face_img, cv2.COLOR_BGR2HSV) if len(face_img.shape) == 3 else None
-    ycrcb = cv2.cvtColor(face_img, cv2.COLOR_BGR2YCrCb) if len(face_img.shape) == 3 else None
+    # Normalize face crop to a canonical 128x128 size so texture & frequency metrics are scale-invariant
+    interp = cv2.INTER_AREA if min(fh, fw) > 128 else cv2.INTER_CUBIC
+    norm_face = cv2.resize(face_img, (128, 128), interpolation=interp)
+    nf_h, nf_w = norm_face.shape[:2]
+
+    gray = cv2.cvtColor(norm_face, cv2.COLOR_BGR2GRAY) if len(norm_face.shape) == 3 else norm_face
+    hsv = cv2.cvtColor(norm_face, cv2.COLOR_BGR2HSV) if len(norm_face.shape) == 3 else None
+    ycrcb = cv2.cvtColor(norm_face, cv2.COLOR_BGR2YCrCb) if len(norm_face.shape) == 3 else None
 
     spoof_reasons = []
     liveness_penalties = 0.0
 
-    # 1. Texture Sharpness & Flatness (Laplacian Variance)
+    # 1. Texture Sharpness & Flatness (Scale-Normalized Laplacian Variance)
     laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    if laplacian_var < 20.0:
+    if laplacian_var < 5.0:
         spoof_reasons.append(f"Low texture variance detected ({laplacian_var:.1f}) - Possible flat paper/blank cutout")
         liveness_penalties += 0.55
-    elif laplacian_var > 1450.0:
+    elif laplacian_var < 12.0:
+        # Mildly soft focus or smooth skin: apply soft penalty so other liveness signals decide
+        liveness_penalties += 0.15
+    elif laplacian_var > 1800.0:
         spoof_reasons.append(f"Extreme high-frequency noise ({laplacian_var:.1f}) - Screen subpixel grid / printer halftone")
-        liveness_penalties += 0.40
+        liveness_penalties += 0.45
 
     # 2. Specular Glare / Glass Reflection Detection (Phone screens & glossy photo paper)
     if hsv is not None:
@@ -298,8 +322,8 @@ def check_anti_spoofing(
         v_chan = hsv[:, :, 2]
         # Pure white, desaturated specular glare hotspots from phone glass / glossy paper
         glare_mask = (v_chan > 246) & (s_chan < 35)
-        glare_pct = (float(np.sum(glare_mask)) / float(fh * fw)) * 100.0
-        if glare_pct > 1.2:
+        glare_pct = (float(np.sum(glare_mask)) / float(nf_h * nf_w)) * 100.0
+        if glare_pct > 1.8:
             spoof_reasons.append(f"Glass/Screen specular glare detected ({glare_pct:.2f}% hotspot area) - Possible phone display or glossy photo")
             liveness_penalties += 0.55
 
@@ -314,20 +338,20 @@ def check_anti_spoofing(
         s_std = float(np.std(hsv[:, :, 1]))
 
         # Real skin has natural chromatic dispersion. Printed paper and screens have clamped or skewed chroma
-        if cr_std < 3.2 and cb_std < 3.0:
+        if cr_std < 3.0 and cb_std < 2.8:
             spoof_reasons.append(f"Unnatural flat color gamut (Cr_std={cr_std:.1f}, Cb_std={cb_std:.1f}) - Monochrome or paper print")
             liveness_penalties += 0.50
-        elif s_std < 4.0:
+        elif s_std < 3.5:
             spoof_reasons.append(f"Desaturated color profile (S_std={s_std:.1f}) - Flat paper printout")
-            liveness_penalties += 0.40
+            liveness_penalties += 0.30
 
         # Dynamic range check: screens elevate black levels due to backlight, paper compresses contrast
         y_min = int(np.percentile(y_chan, 2))
         y_max = int(np.percentile(y_chan, 98))
         dynamic_range = y_max - y_min
-        if dynamic_range < 50:
+        if dynamic_range < 40:
             spoof_reasons.append(f"Low dynamic range ({dynamic_range}) - Paper photocopy or washed-out display")
-            liveness_penalties += 0.35
+            liveness_penalties += 0.30
 
     # 4. 2D FFT Frequency Analysis (Screen Pixel Moiré & Periodic High-Freq Artifacts)
     f = np.fft.fft2(gray)
@@ -343,7 +367,7 @@ def check_anti_spoofing(
     max_hf = float(np.max(mag_hf))
     par = (max_hf / (mean_hf + 1e-5)) if mean_hf > 0 else 0.0
 
-    if par > 50.0 and mean_hf > 12.0:
+    if par > 55.0 and mean_hf > 12.0:
         spoof_reasons.append(f"Digital screen pixel moiré detected (Peak-to-Average={par:.1f}) - Possible phone/tablet display")
         liveness_penalties += 0.50
 
@@ -373,12 +397,14 @@ def check_anti_spoofing(
                         straight_edges += 1
                 if straight_edges >= 2:
                     spoof_reasons.append(f"Rectangular device bezel / paper border detected around face ({straight_edges} sharp edges)")
-                    liveness_penalties += 0.60
+                    liveness_penalties += 0.55
 
-    # Calculate final liveness score and verdict
+    # Calculate final liveness score and verdict using weighted multi-factor scoring
     liveness_score = max(0.05, min(0.99, 1.0 - liveness_penalties))
-    is_spoof = len(spoof_reasons) > 0 or liveness_score < 0.65
-    details = "; ".join(spoof_reasons) if spoof_reasons else "Liveness verified: natural 3D skin chromaticity"
+    is_spoof = liveness_score < 0.65
+    details = "; ".join(spoof_reasons) if is_spoof and spoof_reasons else (
+        "Low combined biometric liveness score" if is_spoof else "Liveness verified: natural 3D skin chromaticity"
+    )
 
     return is_spoof, round(liveness_score, 2), details
 

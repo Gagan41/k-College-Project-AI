@@ -44,6 +44,26 @@ def test_anti_spoofing_detection():
     assert liveness < 0.50
     assert "Low texture variance" in details
 
+
+def test_anti_spoofing_allows_smooth_live_face():
+    # Synthetic smooth-skinned face with natural radial lighting and soft focus (Laplacian var ~8-15)
+    yy, xx = np.mgrid[0:240, 0:240]
+    dist = np.sqrt((xx - 120) ** 2 + (yy - 120) ** 2) / 170.0
+    img = np.zeros((240, 240, 3), dtype=np.uint8)
+    img[:, :, 0] = np.clip(115 - 35 * dist + 15 * (yy / 240.0), 40, 255).astype(np.uint8)
+    img[:, :, 1] = np.clip(150 - 35 * dist, 60, 255).astype(np.uint8)
+    img[:, :, 2] = np.clip(200 - 45 * dist + 20 * (xx / 240.0), 80, 255).astype(np.uint8)
+    # Add soft facial features (eyes, eyebrows, nose shadow, mouth)
+    cv2.ellipse(img, (85, 95), (14, 7), 0, 0, 360, (45, 55, 70), -1)
+    cv2.ellipse(img, (155, 95), (14, 7), 0, 0, 360, (45, 55, 70), -1)
+    cv2.ellipse(img, (120, 130), (8, 16), 0, 0, 360, (90, 115, 160), -1)
+    cv2.ellipse(img, (120, 168), (24, 8), 0, 0, 360, (70, 75, 135), -1)
+    img = cv2.GaussianBlur(img, (5, 5), 1.2)
+
+    is_spoof, liveness, details = check_anti_spoofing(img)
+    assert is_spoof is False, f"Expected smooth live face to pass, got: {details} (liveness={liveness})"
+    assert liveness >= 0.65
+
 def test_student_face_embedding_database_persistence(db):
     student = db.query(Student).first()
     assert student is not None

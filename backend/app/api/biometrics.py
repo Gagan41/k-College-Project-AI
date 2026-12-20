@@ -293,10 +293,14 @@ def check_face_pose(payload: dict):
     fx, fy, fw, fh = faces[0]
     face_crop = frame[max(0, fy):min(h, fy+fh), max(0, fx):min(w, fx+fw)]
 
-    # Clarity check: Laplacian variance must be >= 20.0 to prevent blurry shots
-    gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY) if face_crop.size > 0 else None
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var()) if gray is not None else 0.0
-    camera_clear = bool(lap_var >= 20.0 and fw >= 50 and fh >= 50)
+    # Clarity check: scale-normalized Laplacian variance >= 8.0 to prevent blurry shots without rejecting smooth skin
+    if face_crop.size > 0:
+        norm_crop = cv2.resize(face_crop, (128, 128), interpolation=cv2.INTER_AREA if min(fw, fh) > 128 else cv2.INTER_CUBIC)
+        gray = cv2.cvtColor(norm_crop, cv2.COLOR_BGR2GRAY)
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    else:
+        lap_var = 0.0
+    camera_clear = bool(lap_var >= 8.0 and fw >= 50 and fh >= 50)
 
     current_pose = "FRONT"
     yaw_ratio = 0.5
