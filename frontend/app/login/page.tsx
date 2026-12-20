@@ -110,8 +110,8 @@ export default function LoginPage() {
       setPassword("admin123");
     } else if (role === "FACULTY") {
       setSelectedRole("FACULTY");
-      setEmail("kushalvr15@gmail.com");
-      setPassword("faculty123");
+      setEmail("");
+      setPassword("");
     }
   };
 

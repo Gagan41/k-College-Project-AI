@@ -26,7 +26,8 @@ def login(credentials: LoginRequest, db: Session = Depends(get_db)):
     Authenticate credentials. If OTP 2FA is required, sends a secure 6-digit OTP to the user's email
     or verifies the provided OTP to issue a JWT token.
     """
-    user = db.query(User).filter(User.email == credentials.email).first()
+    normalized_email = credentials.email.strip().lower()
+    user = db.query(User).filter(User.email == normalized_email).first()
     if not user or not verify_password(credentials.password, user.hashed_password):
         logger.warning(f"Failed login attempt for email: {credentials.email}")
         raise HTTPException(
